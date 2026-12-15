@@ -578,7 +578,7 @@ pub fn load_msa_auto<P: AsRef<Path>>(filename: P) -> anyhow::Result<AlignmentKin
             // Amino acids that don't exist in DNA/RNA
             matches!(
                 c,
-                b'E' | b'F' | b'I' | b'L' | b'P' | b'Q' | b'R' | b'V' | b'W' | b'Y'
+                b'E' | b'F' | b'I' | b'L' | b'P' | b'Q' 
             )
         });
 
