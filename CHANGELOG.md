@@ -25,6 +25,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 ### Fixed
 
 - Removed a leftover enum-style filter on `SequenceAttributes` in microbiorust-py `lib.rs`.
+- GenBank and EMBL feature locations that are a single base, alone or in a join such as `join(1..1094,2010300)`, are
+  now parsed instead of being dropped or causing a slice panic (#14)
 
 ## [Unreleased] 06/11/26
 

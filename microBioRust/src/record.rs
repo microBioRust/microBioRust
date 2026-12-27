@@ -72,7 +72,9 @@
 
 ///Shared generic record types to reduce duplication between gbk and embl
 ///Minimal initial introduction: defines generic containers and builders that mirror the existing API where possible
+use lazy_static::lazy_static;
 use paste::paste;
+use regex::Regex;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -268,6 +270,38 @@ pub fn feature_key(line: &str) -> Option<&str> {
         return None;
     }
     rest.split_whitespace().next()
+}
+
+lazy_static! {
+    /// Regex for parsing location coordinates (e.g., "1..1000")
+    /// Used in source and feature coordinate extraction
+    pub(crate) static ref LOCATION_REGEX: Regex = Regex::new(r"([0-9]+)[[:punct:]]+([0-9]+)")
+        .expect("Failed to compile LOCATION_REGEX");
+
+    /// Regex for a location segment that is a single base (e.g., "15" or "complement(15)")
+    static ref SINGLE_BASE_REGEX: Regex = Regex::new(r"(?:^|[\s(<>])([0-9]+)[\s)]*$")
+        .expect("Failed to compile SINGLE_BASE_REGEX");
+}
+
+///collects the (start, stop) of each segment of a feature location line, a single base has the same start and stop
+pub(crate) fn location_segments(line: &str) -> Vec<(u32, u32)> {
+    let number = |s: &str| -> u32 {
+        s.parse()
+            .expect("failed to match and parse numerical location")
+    };
+    let mut segments = Vec::new();
+    // Split on commas first, so that "15,1..9" is not read as the range 15 to 1
+    for part in line.split(',') {
+        if let Some(base) = SINGLE_BASE_REGEX.captures(part)
+            && !LOCATION_REGEX.is_match(part)
+        {
+            segments.push((number(&base[1]), number(&base[1])));
+        }
+        for range in LOCATION_REGEX.captures_iter(part) {
+            segments.push((number(&range[1]), number(&range[2])));
+        }
+    }
+    segments
 }
 
 ///attributes for the noncoding features
