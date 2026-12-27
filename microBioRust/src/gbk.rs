@@ -282,6 +282,7 @@ pub use crate::record::{
     NonCodingAttributes, RangeValue, Record, RecordRead, Records, SequenceAttributeBuilder,
     SequenceAttributes, SourceAttributeBuilder, SourceAttributes, feature_key,
 };
+use crate::record::{LOCATION_REGEX, location_segments};
 use anyhow::{Context, anyhow};
 use bio::alphabets::dna::revcomp;
 use chrono::prelude::*;
@@ -304,11 +305,6 @@ use std::{
 
 // Compile regexes once at module load time for massive performance improvement
 lazy_static! {
-    /// Regex for parsing location coordinates (e.g., "1..1000")
-    /// Used in source and CDS coordinate extraction
-    static ref LOCATION_REGEX: Regex = Regex::new(r"([0-9]+)[[:punct:]]+([0-9]+)")
-        .expect("Failed to compile LOCATION_REGEX");
-
     /// Regex for cleaning odd punctuation and Greek letters from product names
     /// Replaces problematic characters like unclosed quotes, biochemical symbols
     static ref PUNCTUATION_REGEX: Regex = Regex::new(r"[/?()',`]|[α-ωΑ-Ω]")
@@ -509,16 +505,10 @@ impl<B: io::BufRead> RecordRead for Reader<B> {
                 let feature_type: FeatureKind = FeatureKind::Cds;
                 //gather the feature coordinates
                 let joined = self.line_buffer.contains("join");
-                // Use pre-compiled regex from lazy_static for 10-50x performance improvement
-                //let matches: Vec<&regex::Captures> = LOCATION_REGEX.captures_iter(&self.line_buffer).collect();
-                for cap in LOCATION_REGEX.captures_iter(&self.line_buffer) {
+                for (start, stop) in location_segments(&self.line_buffer) {
                     cds_counter += 1;
-                    thestart = cap[1]
-                        .parse()
-                        .expect("failed to match and parse numerical start");
-                    theend = cap[2]
-                        .parse()
-                        .expect("failed to match and parse numerical end");
+                    thestart = start;
+                    theend = stop;
                     startiter.push(thestart);
                     enditer.push(theend);
                 }
@@ -653,11 +643,12 @@ impl<B: io::BufRead> RecordRead for Reader<B> {
                     //collects the DNA sequence and translations on the correct strand
                     if stra == -1 {
                         if cod > 1 {
+                            //a segment shorter than the codon offset gives an empty sequence, not a panic
                             //println!("reverse strand coding start more than one {:?}", &iterablecount);
                             if sto < record.sequence.len() {
-                                sliced_sequence = &record.sequence[sta + cod..sto + 1];
+                                sliced_sequence = &record.sequence[(sta + cod).min(sto + 1)..sto + 1];
                             } else {
-                                sliced_sequence = &record.sequence[sta + cod..sto];
+                                sliced_sequence = &record.sequence[(sta + cod).min(sto)..sto];
                             }
                         } else {
                             //println!("record sta {:?} sto {:?} cod {:?} stra {:?} record.seq length {:?}", &sta, &sto, &cod, &stra, &record.sequence.len());
@@ -685,7 +676,7 @@ impl<B: io::BufRead> RecordRead for Reader<B> {
                     } else {
                         if cod > 1 {
                             //println!("forward strand codon value more than one cnt {:?}", &iterablecount);
-                            sliced_sequence = &record.sequence[sta + cod - 1..sto];
+                            sliced_sequence = &record.sequence[(sta + cod - 1).min(sto)..sto];
                         } else {
                             //println!("forward strand codon value one cnt {:?}", &iterablecount);
                             sliced_sequence = &record.sequence[sta - 1..sto];
@@ -734,18 +725,7 @@ impl<B: io::BufRead> RecordRead for Reader<B> {
                     //check for a gene join
                     nc_joined = self.line_buffer.contains("join");
                     nc_segments.clear();
-                    // Use pre-compiled regex from lazy_static for 10-50x performance improvement
-                    //let matches: Vec<&regex::Captures> = LOCATION_REGEX.captures_iter(&self.line_buffer).collect();
-                    for nc_cap in LOCATION_REGEX.captures_iter(&self.line_buffer) {
-                        nc_segments.push((
-                            nc_cap[1]
-                                .parse::<u32>()
-                                .expect("failed to match and parse numberical start"),
-                            nc_cap[2]
-                                .parse::<u32>()
-                                .expect("failed to match and parse numerical end"),
-                        ));
-                    }
+                    nc_segments.extend(location_segments(&self.line_buffer));
                     nc_strand = if self.line_buffer.contains("complement") {
                         -1
                     } else {
@@ -772,12 +752,7 @@ impl<B: io::BufRead> RecordRead for Reader<B> {
                             in_location = false; // the qualifiers have started
                         }
                         if in_location {
-                            for c in LOCATION_REGEX.captures_iter(&self.line_buffer) {
-                                nc_segments.push((
-                                    c[1].parse().expect("failed to parse numerical start"),
-                                    c[2].parse().expect("failed to parse numerical end"),
-                                ));
-                            }
+                            nc_segments.extend(location_segments(&self.line_buffer));
                         } else if self.line_buffer.contains("/product")
                             && let Some(nc_prod) = self.line_buffer.split('\"').nth(1)
                         {
@@ -1411,6 +1386,57 @@ impl Config {
 mod tests {
     use super::*;
     use std::io::{BufReader, Cursor};
+    /// Parse a 15 base record with one CDS and one 5'UTR at the given locations
+    fn parse_locations(cds: &str, utr: &str) -> Record {
+        let data = [
+            "LOCUS       TEST_SINGLE               15 bp    DNA     linear   BCT 01-JAN-2024",
+            "FEATURES             Location/Qualifiers",
+            "     source          1..15",
+            "                     /organism=\"Test org\"",
+            &format!("     5'UTR           {utr}"),
+            "                     /note=\"utr\"",
+            &format!("     CDS             {cds}"),
+            "                     /locus_tag=\"single\"",
+            "                     /codon_start=3",
+            "ORIGIN",
+            "        1 atgcccatgt agccc",
+            "//",
+        ]
+        .join("\n");
+        let mut reader = Reader {
+            reader: std::io::BufReader::new(std::io::Cursor::new(data)),
+            line_buffer: String::new(),
+        };
+        reader
+            .read(&mut Record::default())
+            .expect("record should parse")
+    }
+    fn cds_range(record: &Record, key: &str) -> (Option<RangeValue>, Option<RangeValue>) {
+        let cds = &record.cds.attributes.attributes[key];
+        (cds.start.clone(), cds.stop.clone())
+    }
+    fn exact(start: u32, stop: u32) -> (Option<RangeValue>, Option<RangeValue>) {
+        (
+            Some(RangeValue::Exact(start)),
+            Some(RangeValue::Exact(stop)),
+        )
+    }
+    #[test]
+    fn test_single_base_in_join() {
+        // A single base is a valid location, first or last in a join
+        let record = parse_locations("join(1..9,15)", "join(3,5..7)");
+        assert_eq!(record.cds.attributes.attributes.len(), 2);
+        assert_eq!(cds_range(&record, "single_0"), exact(1, 9));
+        assert_eq!(cds_range(&record, "single_1"), exact(15, 15));
+        // the 5 of 5'UTR is not a position
+        assert_eq!(record.nc_features.noncoding_attributes.attributes.len(), 2);
+        let record = parse_locations("complement(join(15,1..9))", "4");
+        assert_eq!(record.cds.attributes.attributes.len(), 2);
+        assert_eq!(cds_range(&record, "single_0"), exact(15, 15));
+        assert_eq!(cds_range(&record, "single_1"), exact(1, 9));
+        let utr = &record.nc_features.noncoding_attributes.attributes["nc_1"];
+        assert_eq!((utr.start.clone(), utr.stop.clone()), exact(4, 4));
+    }
     #[test]
     #[allow(unused_mut)]
     #[allow(unused_variables)]
